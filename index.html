@@ -122,10 +122,54 @@ let nextMasterRollNo=Math.max(0,...rows.map(r=>Number(r.masterRollNo)||0))+1;
 const $=id=>document.getElementById(id);
 function switchTab(tab){const data=tab==="data";$("dataTabView").classList.toggle("active",data);$("demandTabView").classList.toggle("active",!data);$("dataTabBtn").classList.toggle("active",data);$("demandTabBtn").classList.toggle("active",!data);$("dataTabBtn").setAttribute("aria-selected",String(data));$("demandTabBtn").setAttribute("aria-selected",String(!data));}
 $("dataTabBtn").addEventListener("click",()=>switchTab("data"));$("demandTabBtn").addEventListener("click",()=>switchTab("demand"));
-const FIREBASE_URL="https://jobcard-entry-form-default-rtdb.asia-southeast1.firebasedatabase.app/records_v2.json";
-const LEGACY_FIREBASE_URL="https://jobcard-entry-form-default-rtdb.asia-southeast1.firebasedatabase.app/records.json";
+const FIREBASE_URL="https://jobcard-entry-form-default-rtdb.asia-southeast1.firebasedatabase.app/records.json";
 let firebaseReady=false, syncTimer=null;
-let memberSyncChain=Promise.resolve(), lastSyncedMembers=new Map(), deletedMemberIds=new Set(), memberSyncBusy=false;
+// Last confirmed Firebase snapshot. Local edits are merged into the latest remote
+// snapshot with Firebase ETag compare-and-set, rather than replacing stale arrays.
+let confirmedRowsSnapshot=[];
+let memberSyncChain=Promise.resolve();
+const cloneRows=list=>JSON.parse(JSON.stringify(Array.isArray(list)?list:[]));
+const rowsById=list=>new Map((Array.isArray(list)?list:[]).map(r=>[String(r.id),r]));
+function sameRecord(a,b){return JSON.stringify(a)===JSON.stringify(b);}
+function changedMemberOps(base,local){
+ const before=rowsById(base),after=rowsById(local),ops=new Map();
+ for(const [id,record] of before){if(!after.has(id))ops.set(id,{base:record,record:null});else if(!sameRecord(record,after.get(id)))ops.set(id,{base:record,record:after.get(id)});}
+ for(const [id,record] of after){if(!before.has(id))ops.set(id,{base:null,record});}
+ return ops;
+}
+async function readRecordsWithEtag(){
+ const r=await fetch(FIREBASE_URL,{cache:'no-store',headers:{'X-Firebase-ETag':'true'}});
+ if(!r.ok)throw Error('HTTP '+r.status);
+ return {data:await r.json(),etag:r.headers.get('ETag')};
+}
+async function mergeAndWriteMemberChanges(ops){
+ for(let attempt=0;attempt<8;attempt++){
+  const {data,etag}=await readRecordsWithEtag();
+  if(!etag)throw Error('Firebase ETag পাওয়া যায়নি');
+  const remote=Array.isArray(data)?ensureMasterRollNumbers(ensureRecordIds(data)):[];
+  const mergedMap=rowsById(remote);
+  for(const [id,op] of ops){
+   if(op.record===null){mergedMap.delete(id);continue;}
+   const current=mergedMap.get(id)||{};
+   if(!op.base){mergedMap.set(id,op.record);continue;}
+   const combined={...current};
+   const keys=new Set([...Object.keys(op.base||{}),...Object.keys(op.record||{})]);
+   for(const key of keys){
+    const beforeValue=op.base?.[key],localValue=op.record?.[key];
+    if(JSON.stringify(beforeValue)!==JSON.stringify(localValue)){
+     if(Object.prototype.hasOwnProperty.call(op.record,key))combined[key]=localValue;else delete combined[key];
+    }
+   }
+   mergedMap.set(id,combined);
+  }
+  const merged=ensureMasterRollNumbers([...mergedMap.values()]);
+  const write=await fetch(FIREBASE_URL,{method:'PUT',headers:{'Content-Type':'application/json','If-Match':etag},body:JSON.stringify(merged)});
+  if(write.status===412)continue;
+  if(!write.ok)throw Error('HTTP '+write.status);
+  return merged;
+ }
+ throw Error('অন্য ডিভাইস থেকে বারবার পরিবর্তন হচ্ছে; আবার চেষ্টা করুন');
+}
 const PROJECTS_KEY="sahara_booth2_projects_v1";
 const GROUPS_KEY="sahara_booth2_groups_v1";
 const FIREBASE_GROUPS_URL="https://jobcard-entry-form-default-rtdb.asia-southeast1.firebasedatabase.app/groups.json";
@@ -136,11 +180,65 @@ let memberGroups=[];let attendanceData={};let attendanceFirebaseReady=false;
 let selectedAttendanceCode="__all__";
 const FIREBASE_PROJECTS_URL="https://jobcard-entry-form-default-rtdb.asia-southeast1.firebasedatabase.app/projects.json";
 let projects=[];let selectedProjectId="";let projectsFirebaseReady=false;let projectSyncChain=Promise.resolve();let projectSyncInProgress=false;
-function persist(){render();if(firebaseReady)syncToFirebase();else $("firebaseStatus").textContent="⚠️ Firebase সংযোগ হচ্ছে—সংযোগ না হওয়া পর্যন্ত পরিবর্তন এই ডিভাইসে থাকবে।";}
-function firebaseKey(id){return String(id).replace(/[.#$\[\]\/]/g,"_");}
-function applyRemoteMembers(remote){const items=remote&&remote.items&&typeof remote.items==="object"?remote.items:{};const deleted=remote&&remote.deleted&&typeof remote.deleted==="object"?remote.deleted:{};const localById=new Map(rows.map(r=>[String(r.id),r]));const merged=[];Object.entries(items).forEach(([id,rec])=>{if(!rec||deleted[id])return;const local=localById.get(id);if(local&&lastSyncedMembers.get(id)!==JSON.stringify(local))merged.push(local);else merged.push({...rec,id});localById.delete(id);});localById.forEach((rec,id)=>{if(!deleted[id])merged.push(rec);});rows=ensureMasterRollNumbers(ensureRecordIds(merged));nextMasterRollNo=Math.max(0,...rows.map(r=>Number(r.masterRollNo)||0))+1;Object.entries(items).forEach(([id,rec])=>{if(rec&&!deleted[id]&&!rows.some(x=>String(x.id)===id))return;});render();}
-async function syncToFirebase(){if(!firebaseReady)return;const snapshot=rows.map(r=>({...r}));memberSyncChain=memberSyncChain.then(async()=>{const current=new Map(snapshot.map(r=>[String(r.id),r]));const ops=[];for(const [id,rec] of current){const json=JSON.stringify(rec);if(lastSyncedMembers.get(id)!==json){ops.push(fetch(FIREBASE_URL.replace(/\.json$/,`/items/${firebaseKey(id)}.json`),{method:"PUT",headers:{"Content-Type":"application/json"},body:json}).then(r=>{if(!r.ok)throw Error("HTTP "+r.status);lastSyncedMembers.set(id,json);deletedMemberIds.delete(id);}));}}for(const id of [...lastSyncedMembers.keys()]){if(!current.has(id)){ops.push(fetch(FIREBASE_URL.replace(/\.json$/,`/deleted/${firebaseKey(id)}.json`),{method:"PUT",headers:{"Content-Type":"application/json"},body:"true"}).then(r=>{if(!r.ok)throw Error("HTTP "+r.status);lastSyncedMembers.delete(id);deletedMemberIds.add(id);}));}}await Promise.all(ops);$("firebaseStatus").textContent="☁️ Firebase Online: পরিবর্তন Sync হয়েছে";}).catch(e=>{$("firebaseStatus").textContent="⚠️ Firebase Sync হয়নি। Internet/Rules পরীক্ষা করুন।";});return memberSyncChain;}
-async function initializeFirebase(){try{let response=await fetch(FIREBASE_URL,{headers:{"X-Firebase-ETag":"true"},cache:"no-store"});if(!response.ok)throw Error("HTTP "+response.status);let remote=await response.json();if(!remote){const legacyResponse=await fetch(LEGACY_FIREBASE_URL,{headers:{"X-Firebase-ETag":"true"},cache:"no-store"});if(!legacyResponse.ok)throw Error("Legacy HTTP "+legacyResponse.status);const legacy=await legacyResponse.json();const seed={items:{},deleted:{}};(Array.isArray(legacy)?legacy:rows).forEach(r=>{const rec={...r};if(!rec.id)rec.id=stableMemberId(rec,Object.keys(seed.items).length);seed.items[firebaseKey(rec.id)]=rec;});const etag=legacyResponse.headers.get("ETag")||'"null_etag"';const seedResponse=await fetch(FIREBASE_URL,{method:"PUT",headers:{"Content-Type":"application/json","if-match":etag},body:JSON.stringify(seed)});if(seedResponse.status===412){response=await fetch(FIREBASE_URL,{cache:"no-store"});if(!response.ok)throw Error("HTTP "+response.status);remote=await response.json();}else{if(!seedResponse.ok)throw Error("Migration HTTP "+seedResponse.status);remote=seed;}}if(!remote||typeof remote!=="object"||Array.isArray(remote))throw Error("নতুন Sync ডেটা ফরম্যাট পাওয়া যায়নি");lastSyncedMembers=new Map(Object.entries(remote.items||{}).filter(([id,r])=>r&&!((remote.deleted||{})[id])).map(([id,r])=>[id,JSON.stringify({...r,id})]));applyRemoteMembers(remote);firebaseReady=true;$("firebaseStatus").textContent="☁️ Firebase Online: নিরাপদ আলাদা Record Sync চালু";await syncToFirebase();syncTimer=setInterval(async()=>{try{if(memberSyncBusy)return;memberSyncBusy=true;const r=await fetch(FIREBASE_URL,{cache:"no-store"});if(!r.ok)return;const latest=await r.json();if(latest&&typeof latest==="object"&&!Array.isArray(latest)){const remoteItems=latest.items||{},remoteDeleted=latest.deleted||{};let changed=false;Object.entries(remoteItems).forEach(([id,rec])=>{if(!rec||remoteDeleted[id])return;const remoteJson=JSON.stringify({...rec,id});const localIndex=rows.findIndex(x=>String(x.id)===id);const oldSynced=lastSyncedMembers.get(id);if(localIndex<0){rows.push({...rec,id});changed=true;}else if(oldSynced!==remoteJson&&JSON.stringify(rows[localIndex])===oldSynced){rows[localIndex]={...rec,id};changed=true;}lastSyncedMembers.set(id,remoteJson);});const before=rows.length;rows=rows.filter(rec=>!remoteDeleted[String(rec.id)]);if(rows.length!==before)changed=true;Object.keys(remoteDeleted).forEach(id=>{lastSyncedMembers.delete(id);});if(changed){rows=ensureMasterRollNumbers(rows);render();}}}catch(e){}finally{memberSyncBusy=false;}},5000);}catch(e){firebaseReady=false;$("firebaseStatus").textContent="⚠️ Firebase Sync চালু হয়নি—Internet/Rules পরীক্ষা করুন। পুরোনো অ্যাপের সঙ্গে একসঙ্গে ব্যবহার করবেন না।";}}
+function persist(){
+ render();
+ if(firebaseReady)syncToFirebase();
+ else $('firebaseStatus').textContent='⚠️ Firebase সংযোগ নেই—ডাটা এখনো অনলাইনে সংরক্ষিত হয়নি। Internet/Rules পরীক্ষা করুন।';
+}
+async function syncToFirebase(){
+ // Serialize writes from this device. Only changes made since the last confirmed
+ // snapshot are applied, preserving unrelated edits made by other devices.
+ memberSyncChain=memberSyncChain.then(async()=>{
+  const ops=changedMemberOps(confirmedRowsSnapshot,rows);
+  if(!ops.size)return;
+  const merged=await mergeAndWriteMemberChanges(ops);
+  rows=merged;
+  confirmedRowsSnapshot=cloneRows(merged);
+  nextMasterRollNo=Math.max(0,...rows.map(r=>Number(r.masterRollNo)||0))+1;
+  render();
+  $('firebaseStatus').textContent='☁️ Firebase Online: পরিবর্তন নিরাপদে Sync হয়েছে';
+ }).catch(e=>{
+  $('firebaseStatus').textContent='⚠️ Firebase Sync হয়নি: '+(e?.message||'Internet/Rules পরীক্ষা করুন');
+ });
+ return memberSyncChain;
+}
+async function initializeFirebase(){
+ try{
+  const {data}=await readRecordsWithEtag();
+  if(Array.isArray(data)){
+   rows=ensureMasterRollNumbers(ensureRecordIds(data));
+  }else{
+   rows=ensureMasterRollNumbers(ensureRecordIds(rows));
+   // Initialize an empty database only. Never overwrite an existing non-array value.
+   const init=await fetch(FIREBASE_URL,{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(rows)});
+   if(!init.ok)throw Error('HTTP '+init.status);
+  }
+  confirmedRowsSnapshot=cloneRows(rows);
+  nextMasterRollNo=Math.max(0,...rows.map(r=>Number(r.masterRollNo)||0))+1;
+  firebaseReady=true;
+  render();
+  $('firebaseStatus').textContent='☁️ Firebase Online: নিরাপদ Sync চালু';
+  if(syncTimer)clearInterval(syncTimer);
+  syncTimer=setInterval(async()=>{
+   try{
+    const {data}=await readRecordsWithEtag();
+    if(!Array.isArray(data))return;
+    const remote=ensureMasterRollNumbers(ensureRecordIds(data));
+    const localChanges=changedMemberOps(confirmedRowsSnapshot,rows);
+    if(localChanges.size){await syncToFirebase();return;}
+    if(!sameRecord(remote,rows)){
+     rows=remote;
+     confirmedRowsSnapshot=cloneRows(remote);
+     nextMasterRollNo=Math.max(0,...rows.map(r=>Number(r.masterRollNo)||0))+1;
+     render();
+    }
+   }catch(e){$('firebaseStatus').textContent='⚠️ Firebase থেকে আপডেট আনা যায়নি; আগের ডাটা রাখা হয়েছে।';}
+  },5000);
+ }catch(e){
+  firebaseReady=false;
+  $('firebaseStatus').textContent='⚠️ Firebase সংযোগ ব্যর্থ—Internet/Database Rules পরীক্ষা করুন। '+(e?.message||'');
+ }
+}
 
 function migrateProjectMemberKeys(list){return (Array.isArray(list)?list:[]).map(p=>{const members=Array.isArray(p.members)?p.members:[];const mapped=[];members.forEach(value=>{if(rows.some(r=>r.id===value)){if(!mapped.includes(value))mapped.push(value);return;}const match=rows.find(r=>r.jobCardNumber===value);if(match&&!mapped.includes(match.id))mapped.push(match.id);});return {...p,completed:!!p.completed,members:mapped};});}
 function loadProjectsLocal(){projects=[];}
