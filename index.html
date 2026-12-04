@@ -655,7 +655,28 @@ function styleExportSheet(ws,headers,data,titleName,totalRowValues={}){
   for(let ci=1;ci<=headers.length;ci++){let maxLen=String(headers[ci-1]??"").length;data.forEach(row=>{const v=String(row?.[ci-1]??"");if(v.length>maxLen)maxLen=v.length;});ws.getColumn(ci).width=Math.max(14,maxLen+3);}
   ws.pageSetup={paperSize:9,orientation:"portrait",fitToPage:true,fitToWidth:1,fitToHeight:0,horizontalCentered:true};
 }
-async function downloadWorkbook(wb,fileName){const buf=await wb.xlsx.writeBuffer();saveAs(new Blob([buf],{type:"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"}),fileName);}
+async function downloadWorkbook(wb,fileName){
+  const buf=await wb.xlsx.writeBuffer();
+  const mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+  if(window.AndroidDownload&&typeof AndroidDownload.saveBlob==="function"){
+    try{
+      const bytes=new Uint8Array(buf);
+      let binary="";
+      const chunkSize=0x8000;
+      for(let i=0;i<bytes.length;i+=chunkSize){
+        binary+=String.fromCharCode.apply(null,bytes.subarray(i,Math.min(i+chunkSize,bytes.length)));
+      }
+      const dataUrl="data:"+mime+";base64,"+btoa(binary);
+      AndroidDownload.saveBlob(dataUrl,fileName);
+      return;
+    }catch(err){
+      console.error("Android Excel download bridge failed:",err);
+      alert("Android-এ Excel ফাইল পাঠানো যায়নি: "+(err&&err.message?err.message:"অজানা সমস্যা"));
+      return;
+    }
+  }
+  saveAs(new Blob([buf],{type:mime}),fileName);
+}
 $("exportBtn").onclick=async()=>{
  if(typeof ExcelJS==="undefined"){alert("ExcelJS লোড হয়নি।");return;}
  const wb=new ExcelJS.Workbook();
